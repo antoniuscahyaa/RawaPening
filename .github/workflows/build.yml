@@ -116,7 +116,7 @@ jobs:
         working-directory: src
         run: |
           echo "=== simbol ksu_* yang dipakai source kernel ==="
-          used=$(grep -rhoE "ksu_[a-z0-9_]+" fs kernel drivers/input security 2>/dev/null | sort -u)
+          used=$(grep -rhoE "[a-z0-9_]*ksu[a-z0-9_]*" fs kernel drivers/input security 2>/dev/null | grep -vE "^(config_)?ksu$|kernelsu" | sort -u)
           missing=0
           for f in $used; do
             if grep -rqwE "$f" KernelSU-Next/kernel; then echo "OK      $f"; else echo "MISSING $f"; missing=1; echo "  dipakai di:"; grep -rnE "$f" fs kernel drivers/input security 2>/dev/null | head -5 | cut -c1-200; fi
@@ -137,6 +137,35 @@ jobs:
           grep -E "CONFIG_KSU|CONFIG_LOCALVERSION" out/.config
           grep -q '^CONFIG_KSU=y' out/.config || { echo "CONFIG_KSU tidak aktif, cek Kconfig KernelSU-Next"; exit 1; }
 
+      - name: Pre-apply KernelSU-Next source patches (fix path_umount race)
+        working-directory: src
+        run: |
+          # Kbuild KernelSU-Next menambal fs/namespace.c & fs/internal.h SAAT build.
+          # Dengan -j, fs/namespace.o bisa sudah terkompilasi sebelum tambalan masuk
+          # -> "undefined reference to path_umount". Jalankan sekali (single job) dulu.
+          export ARCH=arm64 SUBARCH=arm64
+          make -j1 O=out ARCH=arm64 SUBARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- prepare scripts
+          make -j1 O=out ARCH=arm64 SUBARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="-Wno-error" drivers/kernelsu/ > ksu-prepass.log 2>&1 || { tail -40 ksu-prepass.log; exit 1; }
+          grep -n "path_umount" fs/namespace.c fs/internal.h || { echo "path_umount tidak ditambal"; exit 1; }
+          # paksa fs ikut direcompile dengan tambalan
+          touch fs/namespace.c fs/internal.h
+          rm -f out/fs/namespace.o
+
+      - name: Diagnostics (get_ksu_state & audio config)
+        working-directory: src
+        run: |
+          echo "=== get_ksu_state: pemakai di source kernel ==="
+          grep -rn "get_ksu_state" --include=*.c --include=*.h fs kernel include drivers/input security 2>/dev/null | head -20 || true
+          echo "=== get_ksu_state: definisi di KernelSU-Next ==="
+          grep -rn "get_ksu_state" KernelSU-Next 2>/dev/null | head -10 || echo "TIDAK ADA di KernelSU-Next"
+          echo "=== audio config ==="
+          grep -E "CONFIG_SND_SOC_(QDSP6V2|MSM|MSM_QDSP6V2|SDM660|EXT_CODEC|INT_CODEC)|CONFIG_MSM_QDSP6V2|CONFIG_MSM_ADSP_LOADER|CONFIG_SND_SOC=" out/.config || true
+
       - name: Build
         working-directory: src
         run: |
@@ -145,6 +174,8 @@ jobs:
           show_err() {
             echo "=== ERROR LINES ==="
             grep -n -B2 -A8 "error:\|Error 1\|undefined reference\|No rule to make" build.log | head -120
+            echo "=== UNDEFINED (unik) ==="
+            grep "undefined reference" build.log | sed -E "s/.*undefined reference to .(.*)'/\\1/" | sort | uniq -c | sort -rn | head -40
             echo "=== TAIL ==="
             tail -20 build.log
           }
