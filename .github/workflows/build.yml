@@ -62,6 +62,48 @@ jobs:
           echo "--- hook check (harus ada ksu_handle_*) ---"
           grep -rn "ksu_handle" fs drivers/input 2>/dev/null | head -20 || true
 
+      - name: Patch reboot hook (KernelSU-Next legacy butuh ini)
+        working-directory: src
+        run: |
+          python3 - <<'EOF'
+          p = "kernel/reboot.c"
+          s = open(p).read()
+          if "ksu_handle_sys_reboot" in s:
+              print("reboot hook sudah ada")
+          else:
+              decl = ("#ifdef CONFIG_KSU\n"
+                      "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+                      "#endif\n\n")
+              call = ("#ifdef CONFIG_KSU\n"
+                      "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+                      "#endif\n")
+              assert "SYSCALL_DEFINE4(reboot," in s, "SYSCALL_DEFINE4(reboot) tidak ditemukan"
+              s = s.replace("SYSCALL_DEFINE4(reboot,", decl + "SYSCALL_DEFINE4(reboot,", 1)
+              for marker in ("\t/* We only trust the superuser with rebooting the system. */",
+                             "\tif (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))"):
+                  if marker in s:
+                      s = s.replace(marker, call + marker, 1)
+                      break
+              else:
+                  raise SystemExit("titik sisip reboot hook tidak ditemukan")
+              open(p, "w").write(s)
+              print("reboot hook ditambahkan")
+          EOF
+          grep -n "ksu_handle_sys_reboot" kernel/reboot.c
+
+      - name: Hook preflight (cek nama fungsi hook cocok)
+        working-directory: src
+        run: |
+          echo "=== simbol ksu_* yang dipakai source kernel ==="
+          used=$(grep -rhoE "ksu_[a-z0-9_]+" fs kernel drivers/input security 2>/dev/null | sort -u)
+          missing=0
+          for f in $used; do
+            if grep -rqwE "$f" KernelSU-Next/kernel; then echo "OK      $f"; else echo "MISSING $f"; missing=1; fi
+          done
+          echo "=== semua ksu_handle_* yang disediakan KernelSU-Next ==="
+          grep -rhoE "ksu_handle_[a-z0-9_]+|ksu_vfs_read_hook" KernelSU-Next/kernel | sort -u
+          if [ "$missing" = 1 ]; then echo "Ada hook yang namanya tidak cocok, lihat daftar di atas"; exit 1; fi
+
       - name: Configure
         working-directory: src
         run: |
