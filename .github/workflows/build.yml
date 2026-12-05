@@ -1,1 +1,132 @@
+name: Build RawaPening Kernel
 
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_name:
+        description: "Nama kernel (huruf/angka/- saja)"
+        default: "RawaPening"
+      source_repo:
+        description: "Repo source kernel"
+        default: "https://github.com/texascake/kernel_asus_sdm660"
+      source_branch:
+        description: "Branch source"
+        default: "tom/eol/hmp"
+      ksu_branch:
+        description: "Branch KernelSU-Next"
+        default: "legacy"
+      build_user:
+        description: "KBUILD_BUILD_USER"
+        default: "rawapening"
+      build_host:
+        description: "KBUILD_BUILD_HOST"
+        default: "github"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      KNAME: ${{ inputs.kernel_name }}
+      SRC_REPO: ${{ inputs.source_repo }}
+      SRC_BRANCH: ${{ inputs.source_branch }}
+      KSU_BRANCH: ${{ inputs.ksu_branch }}
+      KBUILD_BUILD_USER: ${{ inputs.build_user }}
+      KBUILD_BUILD_HOST: ${{ inputs.build_host }}
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio zip unzip lz4 xz-utils \
+            python3 git make clang lld llvm \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          clang --version | head -1
+
+      - name: Clone kernel source
+        run: |
+          case "$KNAME" in (*[!A-Za-z0-9._-]*|"") echo "Nama kernel tidak valid"; exit 1;; esac
+          git clone --depth 1 -b "$SRC_BRANCH" "$SRC_REPO" src
+          cd src
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' Makefile
+
+      - name: Replace KernelSU with KernelSU-Next
+        working-directory: src
+        run: |
+          rm -rf KernelSU drivers/kernelsu KernelSU-Next
+          git clone --depth 1 -b "$KSU_BRANCH" https://github.com/KernelSU-Next/KernelSU-Next KernelSU-Next
+          ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+          ls drivers/kernelsu | head
+          grep -q kernelsu drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          grep -q kernelsu drivers/Kconfig || sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "--- hook check (harus ada ksu_handle_*) ---"
+          grep -rn "ksu_handle" fs drivers/input 2>/dev/null | head -20 || true
+
+      - name: Configure
+        working-directory: src
+        run: |
+          export ARCH=arm64 SUBARCH=arm64
+          make O=out X00TD_defconfig
+          scripts/config --file out/.config \
+            --set-str LOCALVERSION "-$KNAME" -d LOCALVERSION_AUTO \
+            -e KSU -d KSU_KPROBE_HOOKS
+          make O=out ARCH=arm64 olddefconfig
+          grep -E "CONFIG_KSU|CONFIG_LOCALVERSION" out/.config
+          grep -q '^CONFIG_KSU=y' out/.config || { echo "CONFIG_KSU tidak aktif, cek Kconfig KernelSU-Next"; exit 1; }
+
+      - name: Build
+        working-directory: src
+        run: |
+          make -j"$(nproc)" O=out ARCH=arm64 SUBARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="-Wno-error" 2>&1 | tee build.log
+          test -f out/arch/arm64/boot/Image.gz-dtb
+          cat out/include/generated/utsrelease.h
+
+      - name: Package (AnyKernel3)
+        run: |
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 ak3
+          rm -rf ak3/.git ak3/ramdisk ak3/modules ak3/patch
+          cp src/out/arch/arm64/boot/Image.gz-dtb ak3/
+          cat > ak3/anykernel.sh <<'EOF'
+          properties() { '
+          kernel.string=@KNAME@
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=X00TD
+          device.name2=X00T
+          device.name3=ASUS_X00TD
+          device.name4=ASUS_X00T
+          supported.versions=
+          supported.patchlevels=
+          '; }
+          block=/dev/block/platform/soc/c0c4000.sdhci/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+          . tools/ak3-core.sh;
+          dump_boot;
+          write_boot;
+          EOF
+          sed -i 's/^          //' ak3/anykernel.sh
+          sed -i "s/@KNAME@/$KNAME/" ak3/anykernel.sh
+          VER=$(grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' src/Makefile | awk '{print $3}' | paste -sd.)
+          cd ak3 && zip -r9 "../${KNAME}-${VER}-KSUNext-X00TD-$(date +%Y%m%d).zip" . -x '.git*' 'README.md'
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.kernel_name }}-X00TD
+          path: ${{ github.workspace }}/*.zip
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: src/build.log
+          if-no-files-found: ignore
