@@ -77,10 +77,26 @@ jobs:
       - name: Build
         working-directory: src
         run: |
-          make -j"$(nproc)" O=out ARCH=arm64 SUBARCH=arm64 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            KCFLAGS="-Wno-error" 2>&1 | tee build.log
+          echo "--- vdso32 info ---"
+          grep -n "COMPAT\|ARM32\|ld" arch/arm64/kernel/vdso32/Makefile | head -30 || true
+          build() {
+            make -j"$(nproc)" O=out ARCH=arm64 SUBARCH=arm64 \
+              CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+              CROSS_COMPILE=aarch64-linux-gnu- \
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+              CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+              KCFLAGS="-Wno-error" > build.log 2>&1
+          }
+          if ! build; then
+            if grep -q "cannot represent machine" build.log; then
+              echo "::warning::vdso32 gagal link, ulangi dengan COMPAT_VDSO dimatikan"
+              scripts/config --file out/.config -d COMPAT_VDSO
+              make O=out ARCH=arm64 olddefconfig
+              build || { tail -60 build.log; exit 1; }
+            else
+              tail -60 build.log; exit 1
+            fi
+          fi
           test -f out/arch/arm64/boot/Image.gz-dtb
           cat out/include/generated/utsrelease.h
 
