@@ -166,7 +166,8 @@ jobs:
           make -j1 O=out ARCH=arm64 SUBARCH=arm64 CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-            KCFLAGS="-Wno-error" drivers/kernelsu/ > ksu-prepass.log 2>&1 || { tail -40 ksu-prepass.log; exit 1; }
+            KCFLAGS="-Wno-error" drivers/kernelsu/ > ksu-prepass.log 2>&1 || echo "::notice::pre-pass compile berhenti (normal: flask.h belum digenerate; yang dibutuhkan hanya tambalan sumber)"
+          grep -E "KSU_NEXT" ksu-prepass.log | head -20 || true
           grep -n "path_umount" fs/namespace.c fs/internal.h || { echo "path_umount tidak ditambal"; exit 1; }
           # paksa fs ikut direcompile dengan tambalan
           touch fs/namespace.c fs/internal.h
