@@ -1,0 +1,248 @@
+name: Build RawaPening Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_name:
+        description: "Nama kernel (huruf/angka/- saja)"
+        default: "RawaPening"
+      source_repo:
+        description: "Repo source kernel"
+        default: "https://github.com/texascake/kernel_asus_sdm660"
+      source_branch:
+        description: "Branch source"
+        default: "tom/eol/hmp"
+      ksu_branch:
+        description: "Branch KernelSU-Next"
+        default: "legacy"
+      build_user:
+        description: "KBUILD_BUILD_USER"
+        default: "rawapening"
+      build_host:
+        description: "KBUILD_BUILD_HOST"
+        default: "github"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      KNAME: ${{ inputs.kernel_name }}
+      SRC_REPO: ${{ inputs.source_repo }}
+      SRC_BRANCH: ${{ inputs.source_branch }}
+      KSU_BRANCH: ${{ inputs.ksu_branch }}
+      KBUILD_BUILD_USER: ${{ inputs.build_user }}
+      KBUILD_BUILD_HOST: ${{ inputs.build_host }}
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio zip unzip lz4 xz-utils \
+            python3 git make clang lld llvm \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          clang --version | head -1
+
+      - name: Clone kernel source
+        run: |
+          case "$KNAME" in (*[!A-Za-z0-9._-]*|"") echo "Nama kernel tidak valid"; exit 1;; esac
+          git clone --depth 1 -b "$SRC_BRANCH" "$SRC_REPO" src
+          cd src
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' Makefile
+
+      - name: Replace KernelSU with KernelSU-Next
+        working-directory: src
+        run: |
+          rm -rf KernelSU drivers/kernelsu KernelSU-Next
+          git clone --depth 1 -b "$KSU_BRANCH" https://github.com/KernelSU-Next/KernelSU-Next KernelSU-Next
+          ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+          ls drivers/kernelsu | head
+          grep -q kernelsu drivers/Makefile || echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          grep -q kernelsu drivers/Kconfig || sed -i '$i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          echo "--- hook check (harus ada ksu_handle_*) ---"
+          grep -rn "ksu_handle" fs drivers/input 2>/dev/null | head -20 || true
+
+      - name: Patch reboot hook (KernelSU-Next legacy butuh ini)
+        working-directory: src
+        run: |
+          python3 - <<'EOF'
+          p = "kernel/reboot.c"
+          s = open(p).read()
+          if "ksu_handle_sys_reboot" in s:
+              print("reboot hook sudah ada")
+          else:
+              decl = ("#ifdef CONFIG_KSU\n"
+                      "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+                      "#endif\n\n")
+              call = ("#ifdef CONFIG_KSU\n"
+                      "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+                      "#endif\n")
+              assert "SYSCALL_DEFINE4(reboot," in s, "SYSCALL_DEFINE4(reboot) tidak ditemukan"
+              s = s.replace("SYSCALL_DEFINE4(reboot,", decl + "SYSCALL_DEFINE4(reboot,", 1)
+              for marker in ("\t/* We only trust the superuser with rebooting the system. */",
+                             "\tif (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))"):
+                  if marker in s:
+                      s = s.replace(marker, call + marker, 1)
+                      break
+              else:
+                  raise SystemExit("titik sisip reboot hook tidak ditemukan")
+              open(p, "w").write(s)
+              print("reboot hook ditambahkan")
+          EOF
+          grep -n "ksu_handle_sys_reboot" kernel/reboot.c
+
+      - name: Backport ALIGN_DOWN (tidak ada di kernel 4.4)
+        working-directory: src
+        run: |
+          python3 - <<'EOF'
+          import re
+          p = "include/linux/kernel.h"
+          s = open(p).read()
+          if re.search(r"^#\s*define\s+ALIGN_DOWN", s, re.M):
+              print("ALIGN_DOWN sudah ada")
+          else:
+              m = re.search(r"^#define\s+ALIGN\(x,\s*a\).*$", s, re.M)
+              assert m, "definisi ALIGN tidak ditemukan"
+              add = ("\n#ifndef ALIGN_DOWN\n"
+                     "#define ALIGN_DOWN(x, a)\t\t__ALIGN_KERNEL((x) - ((a) - 1), (a))\n"
+                     "#endif")
+              s = s[:m.end()] + add + s[m.end():]
+              open(p, "w").write(s)
+              print("ALIGN_DOWN ditambahkan")
+          EOF
+          grep -n -B1 -A2 "ALIGN_DOWN" include/linux/kernel.h
+
+      - name: Hook preflight (cek nama fungsi hook cocok)
+        working-directory: src
+        run: |
+          echo "=== simbol ksu_* yang dipakai source kernel ==="
+          used=$(grep -rhoE "[a-z0-9_]*ksu[a-z0-9_]*" fs kernel drivers/input security 2>/dev/null | grep -vE "^(config_)?ksu$|kernelsu" | sort -u)
+          missing=0
+          for f in $used; do
+            if grep -rqwE "$f" KernelSU-Next/kernel; then echo "OK      $f"; else echo "MISSING $f"; missing=1; echo "  dipakai di:"; grep -rnE "$f" fs kernel drivers/input security 2>/dev/null | head -5 | cut -c1-200; fi
+          done
+          echo "=== semua ksu_handle_* yang disediakan KernelSU-Next ==="
+          grep -rhoE "ksu_handle_[a-z0-9_]+|ksu_vfs_read_hook" KernelSU-Next/kernel | sort -u
+          if [ "$missing" = 1 ]; then echo "::warning::Ada simbol ksu_* yang tidak disediakan KernelSU-Next (lihat daftar MISSING). Build tetap dilanjutkan."; fi
+
+      - name: Configure
+        working-directory: src
+        run: |
+          export ARCH=arm64 SUBARCH=arm64
+          make O=out X00TD_defconfig
+          scripts/config --file out/.config \
+            --set-str LOCALVERSION "-$KNAME" -d LOCALVERSION_AUTO \
+            -e KSU -d KSU_KPROBE_HOOKS
+          make O=out ARCH=arm64 olddefconfig
+          grep -E "CONFIG_KSU|CONFIG_LOCALVERSION" out/.config
+          grep -q '^CONFIG_KSU=y' out/.config || { echo "CONFIG_KSU tidak aktif, cek Kconfig KernelSU-Next"; exit 1; }
+
+      - name: Pre-apply KernelSU-Next source patches (fix path_umount race)
+        working-directory: src
+        run: |
+          # Kbuild KernelSU-Next menambal fs/namespace.c & fs/internal.h SAAT build.
+          # Dengan -j, fs/namespace.o bisa sudah terkompilasi sebelum tambalan masuk
+          # -> "undefined reference to path_umount". Jalankan sekali (single job) dulu.
+          export ARCH=arm64 SUBARCH=arm64
+          make -j1 O=out ARCH=arm64 SUBARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- prepare scripts
+          make -j1 O=out ARCH=arm64 SUBARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="-Wno-error" drivers/kernelsu/ > ksu-prepass.log 2>&1 || { tail -40 ksu-prepass.log; exit 1; }
+          grep -n "path_umount" fs/namespace.c fs/internal.h || { echo "path_umount tidak ditambal"; exit 1; }
+          # paksa fs ikut direcompile dengan tambalan
+          touch fs/namespace.c fs/internal.h
+          rm -f out/fs/namespace.o
+
+      - name: Diagnostics (get_ksu_state & audio config)
+        working-directory: src
+        run: |
+          echo "=== get_ksu_state: pemakai di source kernel ==="
+          grep -rn "get_ksu_state" --include=*.c --include=*.h fs kernel include drivers/input security 2>/dev/null | head -20 || true
+          echo "=== get_ksu_state: definisi di KernelSU-Next ==="
+          grep -rn "get_ksu_state" KernelSU-Next 2>/dev/null | head -10 || echo "TIDAK ADA di KernelSU-Next"
+          echo "=== audio config ==="
+          grep -E "CONFIG_SND_SOC_(QDSP6V2|MSM|MSM_QDSP6V2|SDM660|EXT_CODEC|INT_CODEC)|CONFIG_MSM_QDSP6V2|CONFIG_MSM_ADSP_LOADER|CONFIG_SND_SOC=" out/.config || true
+
+      - name: Build
+        working-directory: src
+        run: |
+          echo "--- vdso32 info ---"
+          grep -n "COMPAT\|ARM32\|ld" arch/arm64/kernel/vdso32/Makefile | head -30 || true
+          show_err() {
+            echo "=== ERROR LINES ==="
+            grep -n -B2 -A8 "error:\|Error 1\|undefined reference\|No rule to make" build.log | head -120
+            echo "=== UNDEFINED (unik) ==="
+            grep "undefined reference" build.log | sed -E "s/.*undefined reference to .(.*)'/\\1/" | sort | uniq -c | sort -rn | head -40
+            echo "=== TAIL ==="
+            tail -20 build.log
+          }
+          build() {
+            make -k -j"$(nproc)" O=out ARCH=arm64 SUBARCH=arm64 \
+              CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+              CROSS_COMPILE=aarch64-linux-gnu- \
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+              CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+              KCFLAGS="-Wno-error" > build.log 2>&1
+          }
+          if ! build; then
+            if grep -q "cannot represent machine" build.log; then
+              echo "::warning::vdso32 gagal link, ulangi dengan COMPAT_VDSO dimatikan"
+              scripts/config --file out/.config -d COMPAT_VDSO
+              make O=out ARCH=arm64 olddefconfig
+              build || { show_err; exit 1; }
+            else
+              show_err; exit 1
+            fi
+          fi
+          test -f out/arch/arm64/boot/Image.gz-dtb
+          cat out/include/generated/utsrelease.h
+
+      - name: Package (AnyKernel3)
+        run: |
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 ak3
+          rm -rf ak3/.git ak3/ramdisk ak3/modules ak3/patch
+          cp src/out/arch/arm64/boot/Image.gz-dtb ak3/
+          cat > ak3/anykernel.sh <<'EOF'
+          properties() { '
+          kernel.string=@KNAME@
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=X00TD
+          device.name2=X00T
+          device.name3=ASUS_X00TD
+          device.name4=ASUS_X00T
+          supported.versions=
+          supported.patchlevels=
+          '; }
+          block=/dev/block/platform/soc/c0c4000.sdhci/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+          . tools/ak3-core.sh;
+          dump_boot;
+          write_boot;
+          EOF
+          sed -i 's/^          //' ak3/anykernel.sh
+          sed -i "s/@KNAME@/$KNAME/" ak3/anykernel.sh
+          VER=$(grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL)' src/Makefile | awk '{print $3}' | paste -sd.)
+          cd ak3 && zip -r9 "../${KNAME}-${VER}-KSUNext-X00TD-$(date +%Y%m%d).zip" . -x '.git*' 'README.md'
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.kernel_name }}-X00TD
+          path: ${{ github.workspace }}/*.zip
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: src/build.log
+          if-no-files-found: ignore
