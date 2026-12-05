@@ -128,6 +128,26 @@ jobs:
           EOF
           grep -n -B1 -A2 "ALIGN_DOWN" include/linux/kernel.h
 
+      - name: Fix duplicate object name snd-soc-qdsp6v2.o (thin archive collision)
+        working-directory: src
+        run: |
+          # sound/soc/msm/Makefile dan sound/soc/msm/qdsp6v2/Makefile sama-sama membuat
+          # "snd-soc-qdsp6v2.o". Saat built-in.o (thin archive) digabung, binutils baru
+          # menganggap keduanya satu nama -> composite qdsp6v2 (adsp_err, msm-pcm-routing-v2,
+          # msm-audio-effects-q6-v2) hilang dari link. Ganti nama yang di level atas.
+          f=sound/soc/msm/Makefile
+          if grep -q "snd-soc-qdsp6v2-fe" "$f"; then
+            echo "sudah diganti"
+          else
+            sed -i 's/snd-soc-qdsp6v2/snd-soc-qdsp6v2-fe/g' "$f"
+          fi
+          grep -n "qdsp6v2" "$f"
+          # sub-Makefile harus tetap memakai nama aslinya
+          grep -c "snd-soc-qdsp6v2.o" sound/soc/msm/qdsp6v2/Makefile
+          if grep -rn "snd-soc-qdsp6v2-fe" --include=Makefile --include=Kbuild --include=Kconfig . | grep -v "^./sound/soc/msm/Makefile"; then
+            echo "::warning::nama lama dipakai file lain, cek manual"
+          fi
+
       - name: Hook preflight (cek nama fungsi hook cocok)
         working-directory: src
         run: |
