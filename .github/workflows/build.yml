@@ -146,6 +146,7 @@ jobs:
         run: |
           export ARCH=arm64 SUBARCH=arm64
           make O=out X00TD_defconfig
+          cp out/.config out/.config.defconfig
           scripts/config --file out/.config \
             --set-str LOCALVERSION "-$KNAME" -d LOCALVERSION_AUTO \
             -e KSU -d KSU_KPROBE_HOOKS
@@ -256,10 +257,40 @@ jobs:
           name: ${{ inputs.kernel_name }}-X00TD
           path: ${{ github.workspace }}/*.zip
 
+      - name: Collect diagnostics
+        if: always()
+        working-directory: src
+        run: |
+          {
+            echo "##### diff: defconfig -> final .config"
+            diff out/.config.defconfig out/.config || true
+            echo; echo "##### audio-related config"
+            grep -E "SND_SOC|QDSP6|ADSP|MSM_AUDIO|AUDIO" out/.config || true
+            for d in sound/soc/msm/qdsp6v2 sound/soc/msm drivers/misc/qcom/qdsp6v2; do
+              echo; echo "##### $d/Makefile"; cat "$d/Makefile" 2>&1
+            done
+            echo; echo "##### simbol yang HARUSNYA didefinisikan (T = ada, kosong = tidak ada)"
+            for o in out/sound/soc/msm/qdsp6v2/adsp_err.o \
+                     out/sound/soc/msm/qdsp6v2/msm-pcm-routing-v2.o \
+                     out/sound/soc/msm/qdsp6v2/msm-audio-effects-q6-v2.o; do
+              echo "--- $o"; ls -la "$o" 2>&1
+              aarch64-linux-gnu-nm "$o" 2>&1 | grep -E " [TtWw] (adsp_err_get|msm_pcm_routing_(acquire|release)_lock|msm_audio_effects_bass)" || echo "(tidak ada simbol)"
+            done
+            echo; echo "##### anggota built-in.o"
+            for b in out/sound/soc/msm/qdsp6v2/built-in.o out/sound/soc/msm/built-in.o; do
+              echo "--- $b"; ls -la "$b" 2>&1; aarch64-linux-gnu-ar t "$b" 2>&1 | head -60
+            done
+            echo; echo "##### ksu hook files in tree"
+            grep -rn "get_ksu_state" kernel/reboot.c | head
+          } > diag.txt 2>&1 || true
+          wc -l diag.txt
+
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: src/build.log
+          path: |
+            src/build.log
+            src/diag.txt
           if-no-files-found: ignore
