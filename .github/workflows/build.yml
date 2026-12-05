@@ -21,6 +21,9 @@ on:
       build_host:
         description: "KBUILD_BUILD_HOST"
         default: "github"
+      manager_package:
+        description: "Package name manager KernelSU-Next (kosongkan = default; isi untuk manager 'spoofed')"
+        default: ""
 
 jobs:
   build:
@@ -33,6 +36,7 @@ jobs:
       KSU_BRANCH: ${{ inputs.ksu_branch }}
       KBUILD_BUILD_USER: ${{ inputs.build_user }}
       KBUILD_BUILD_HOST: ${{ inputs.build_host }}
+      MGR_PKG: ${{ inputs.manager_package }}
     steps:
       - name: Install dependencies
         run: |
@@ -223,8 +227,10 @@ jobs:
               CROSS_COMPILE=aarch64-linux-gnu- \
               CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
               CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+              ${MGR_PKG:+KSU_MANAGER_PACKAGE="$MGR_PKG"} \
               KCFLAGS="-Wno-error" > build.log 2>&1
           }
+          case "$MGR_PKG" in (*[!A-Za-z0-9._]*) echo "manager_package tidak valid"; exit 1;; esac
           if ! build; then
             if grep -q "cannot represent machine" build.log; then
               echo "::warning::vdso32 gagal link, ulangi dengan COMPAT_VDSO dimatikan"
@@ -236,6 +242,10 @@ jobs:
             fi
           fi
           test -f out/arch/arm64/boot/Image.gz-dtb
+          if [ -n "$MGR_PKG" ]; then
+            grep -m1 "Manager package name" build.log \
+              || echo "::warning::Kbuild KernelSU-Next tidak menampilkan 'Manager package name' - KSU_MANAGER_PACKAGE mungkin tidak dipakai versi ini"
+          fi
           cat out/include/generated/utsrelease.h
 
       - name: Package (AnyKernel3)
