@@ -79,6 +79,12 @@ jobs:
         run: |
           echo "--- vdso32 info ---"
           grep -n "COMPAT\|ARM32\|ld" arch/arm64/kernel/vdso32/Makefile | head -30 || true
+          show_err() {
+            echo "=== ERROR LINES ==="
+            grep -n -B2 -A8 "error:\|Error 1\|undefined reference\|No rule to make" build.log | head -120
+            echo "=== TAIL ==="
+            tail -20 build.log
+          }
           build() {
             make -j"$(nproc)" O=out ARCH=arm64 SUBARCH=arm64 \
               CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
@@ -92,9 +98,9 @@ jobs:
               echo "::warning::vdso32 gagal link, ulangi dengan COMPAT_VDSO dimatikan"
               scripts/config --file out/.config -d COMPAT_VDSO
               make O=out ARCH=arm64 olddefconfig
-              build || { tail -60 build.log; exit 1; }
+              build || { show_err; exit 1; }
             else
-              tail -60 build.log; exit 1
+              show_err; exit 1
             fi
           fi
           test -f out/arch/arm64/boot/Image.gz-dtb
