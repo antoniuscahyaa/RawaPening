@@ -91,6 +91,22 @@ jobs:
           EOF
           grep -n "ksu_handle_sys_reboot" kernel/reboot.c
 
+      - name: Provide get_ksu_state (dipanggil hook fs/*.c, tidak ada di KernelSU-Next)
+        working-directory: src
+        run: |
+          # Source kernel memanggil `if (get_ksu_state() > 0)` sebelum tiap hook ksu_handle_*.
+          # KernelSU-Next tidak mendefinisikannya. Nilai > 0 = KSU aktif, jadi selalu return 1.
+          grep -q "get_ksu_state" kernel/reboot.c || cat >> kernel/reboot.c <<'EOT'
+
+          #ifdef CONFIG_KSU
+          int get_ksu_state(void)
+          {
+          	return 1;
+          }
+          #endif
+          EOT
+          tail -8 kernel/reboot.c
+
       - name: Backport ALIGN_DOWN (tidak ada di kernel 4.4)
         working-directory: src
         run: |
@@ -116,7 +132,7 @@ jobs:
         working-directory: src
         run: |
           echo "=== simbol ksu_* yang dipakai source kernel ==="
-          used=$(grep -rhoE "[a-z0-9_]*ksu[a-z0-9_]*" fs kernel drivers/input security 2>/dev/null | grep -vE "^(config_)?ksu$|kernelsu" | sort -u)
+          used=$(grep -rhoE "[a-z0-9_]*ksu[a-z0-9_]*" fs kernel drivers/input security 2>/dev/null | grep -E "(^|_)ksu(_|$)" | grep -viE "^config_ksu$|kernelsu" | sort -u)
           missing=0
           for f in $used; do
             if grep -rqwE "$f" KernelSU-Next/kernel; then echo "OK      $f"; else echo "MISSING $f"; missing=1; echo "  dipakai di:"; grep -rnE "$f" fs kernel drivers/input security 2>/dev/null | head -5 | cut -c1-200; fi
@@ -146,10 +162,10 @@ jobs:
           export ARCH=arm64 SUBARCH=arm64
           make -j1 O=out ARCH=arm64 SUBARCH=arm64 CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- prepare scripts
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- prepare scripts
           make -j1 O=out ARCH=arm64 SUBARCH=arm64 CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
             KCFLAGS="-Wno-error" drivers/kernelsu/ > ksu-prepass.log 2>&1 || { tail -40 ksu-prepass.log; exit 1; }
           grep -n "path_umount" fs/namespace.c fs/internal.h || { echo "path_umount tidak ditambal"; exit 1; }
           # paksa fs ikut direcompile dengan tambalan
