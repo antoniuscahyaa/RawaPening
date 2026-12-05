@@ -24,6 +24,9 @@ on:
       manager_package:
         description: "Package name manager KernelSU-Next (kosongkan = default; isi untuk manager 'spoofed')"
         default: ""
+      ksu_diag:
+        description: "Diagnostik: cetak log kernel saat manager memanggil supercall (true/false)"
+        default: "false"
 
 jobs:
   build:
@@ -37,6 +40,7 @@ jobs:
       KBUILD_BUILD_USER: ${{ inputs.build_user }}
       KBUILD_BUILD_HOST: ${{ inputs.build_host }}
       MGR_PKG: ${{ inputs.manager_package }}
+      KSU_DIAG: ${{ inputs.ksu_diag }}
     steps:
       - name: Install dependencies
         run: |
@@ -70,6 +74,7 @@ jobs:
         working-directory: src
         run: |
           python3 - <<'EOF'
+          import os
           p = "kernel/reboot.c"
           s = open(p).read()
           if "ksu_handle_sys_reboot" in s:
@@ -81,6 +86,12 @@ jobs:
               call = ("#ifdef CONFIG_KSU\n"
                       "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
                       "#endif\n")
+              if os.environ.get("KSU_DIAG") == "true":
+                  call = ("#ifdef CONFIG_KSU\n"
+                          "\tif (magic1 == 0xDEADBEEF)\n"
+                          "\t\tprintk(KERN_INFO \"ksu-diag: reboot supercall magic1=%x magic2=%x cmd=%u\\n\", magic1, magic2, cmd);\n"
+                          "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+                          "#endif\n")
               assert "SYSCALL_DEFINE4(reboot," in s, "SYSCALL_DEFINE4(reboot) tidak ditemukan"
               s = s.replace("SYSCALL_DEFINE4(reboot,", decl + "SYSCALL_DEFINE4(reboot,", 1)
               for marker in ("\t/* We only trust the superuser with rebooting the system. */",
