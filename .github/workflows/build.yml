@@ -258,16 +258,22 @@ jobs:
           supported.versions=
           supported.patchlevels=
           '; }
-          block=auto;
+          # AnyKernel3 terbaru memakai variabel HURUF BESAR (BLOCK, IS_SLOT_DEVICE, ...);
+          # versi lama memakai huruf kecil. Set keduanya supaya cocok dengan versi apa pun.
+          BLOCK=auto;
           for b in /dev/block/bootdevice/by-name/boot \
                    /dev/block/platform/soc/c0c4000.sdhci/by-name/boot \
                    /dev/block/platform/soc/*/by-name/boot \
                    /dev/block/by-name/boot; do
-            if [ -e "$b" ]; then block=$b; break; fi;
+            if [ -e "$b" ]; then BLOCK=$b; break; fi;
           done;
-          is_slot_device=0;
-          ramdisk_compression=auto;
-          patch_vbmeta_flag=auto;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          block=$BLOCK;
+          is_slot_device=$IS_SLOT_DEVICE;
+          ramdisk_compression=$RAMDISK_COMPRESSION;
+          patch_vbmeta_flag=$PATCH_VBMETA_FLAG;
           . tools/ak3-core.sh;
           dump_boot;
           write_boot;
