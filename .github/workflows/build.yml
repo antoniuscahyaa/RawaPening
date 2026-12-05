@@ -91,6 +91,27 @@ jobs:
           EOF
           grep -n "ksu_handle_sys_reboot" kernel/reboot.c
 
+      - name: Backport ALIGN_DOWN (tidak ada di kernel 4.4)
+        working-directory: src
+        run: |
+          python3 - <<'EOF'
+          import re
+          p = "include/linux/kernel.h"
+          s = open(p).read()
+          if re.search(r"^#\s*define\s+ALIGN_DOWN", s, re.M):
+              print("ALIGN_DOWN sudah ada")
+          else:
+              m = re.search(r"^#define\s+ALIGN\(x,\s*a\).*$", s, re.M)
+              assert m, "definisi ALIGN tidak ditemukan"
+              add = ("\n#ifndef ALIGN_DOWN\n"
+                     "#define ALIGN_DOWN(x, a)\t\t__ALIGN_KERNEL((x) - ((a) - 1), (a))\n"
+                     "#endif")
+              s = s[:m.end()] + add + s[m.end():]
+              open(p, "w").write(s)
+              print("ALIGN_DOWN ditambahkan")
+          EOF
+          grep -n -B1 -A2 "ALIGN_DOWN" include/linux/kernel.h
+
       - name: Hook preflight (cek nama fungsi hook cocok)
         working-directory: src
         run: |
@@ -128,7 +149,7 @@ jobs:
             tail -20 build.log
           }
           build() {
-            make -j"$(nproc)" O=out ARCH=arm64 SUBARCH=arm64 \
+            make -k -j"$(nproc)" O=out ARCH=arm64 SUBARCH=arm64 \
               CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
               CROSS_COMPILE=aarch64-linux-gnu- \
               CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
